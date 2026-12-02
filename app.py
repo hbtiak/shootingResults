@@ -5,6 +5,8 @@ import pdfplumber
 import pandas as pd
 import io
 import re
+import asyncio
+from playwright.async_api import async_playwright
 
 # --- CONFIGURATION ---
 BASE_URL = "https://www.thenrai.in/"
@@ -12,38 +14,52 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
+# Years available on the NRAI site (as per your request)
+AVAILABLE_YEARS = [str(year) for year in range(2015, 2027)]
+
 st.set_page_config(page_title="NRAI Results Scraper", layout="wide")
 
-# --- HELPER FUNCTIONS ---
+# --- SCRAPING FUNCTIONS (Playwright for dynamic loading) ---
 
-@st.cache_data(show_spinner=False)
-def get_competition_links():
-    """Fetches the main results page and extracts all competition links."""
-    try:
-        response = requests.get(f"{BASE_URL}results.aspx", headers=HEADERS)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.content, "html.parser")
+async def fetch_competitions_for_year(year):
+    """Uses Playwright to select a year and scrape the resulting competition links."""
+    competitions = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
         
-        links = []
-        for a_tag in soup.find_all('a', href=True):
-            if 'details.aspx?view=' in a_tag['href']:
-                full_url = f"{BASE_URL}{a_tag['href']}"
-                text = a_tag.text.strip()
-                clean_text = re.sub(r'^\d+\.\s*', '', text)
-                links.append({"title": clean_text, "url": full_url})
-        return links
-    except Exception as e:
-        st.error(f"Error fetching competition links: {e}")
-        return []
-
-def find_competition(competition_keyword, links):
-    """Finds the specific competition URL based on a keyword."""
-    for link in links:
-        if competition_keyword.lower() in link['title'].lower():
-            return link
-    return None
+        try:
+            await page.goto(f"{BASE_URL}results.aspx", timeout=30000)
+            
+            # Select the year from the dropdown. 
+            # We find the select element and choose the option with the matching value.
+            await page.select_option("select", value=year)
+            
+            # Wait for the ASP.NET postback to finish and the page to update
+            await page.wait_for_load_state("networkidle", timeout=15000)
+            
+            content = await page.content()
+            soup = BeautifulSoup(content, "html.parser")
+            
+            for a_tag in soup.find_all('a', href=True):
+                if 'details.aspx?view=' in a_tag['href']:
+                    full_url = f"{BASE_URL}{a_tag['href']}"
+                    text = a_tag.text.strip()
+                    clean_text = re.sub(r'^\d+\.\s*', '', text)
+                    competitions.append({"title": clean_text, "url": full_url})
+                    
+        except Exception as e:
+            print(f"Error fetching year {year}: {e}")
+        finally:
+            await browser.close()
+            
+    return competitions
 
 @st.cache_data(show_spinner=False)
+def get_competition_links(year):
+    """Wrapper to run the async Playwright function in Streamlit."""
+    return asyncio.run(fetch_competitions_for_year(year))
+
 def get_pdf_links(competition_url):
     """Goes to the competition detail page and extracts PDF links with their categories."""
     try:
@@ -62,10 +78,9 @@ def get_pdf_links(competition_url):
                 else:
                     full_pdf_url = f"https://www.thenrai.in/{href}"
                 
-                # The text of the link is the event category (e.g., "50M 3P NR")
                 category_name = a_tag.text.strip()
                 if not category_name:
-                    category_name = "Unknown Category PDF"
+                    category_name = f"Event PDF - {len(pdf_links) + 1}"
                     
                 pdf_links.append({"name": category_name, "url": full_pdf_url})
         return pdf_links
@@ -83,35 +98,60 @@ def download_pdf(url):
         st.error(f"Error downloading PDF: {e}")
         return None
 
-def extract_tables_from_pdf(pdf_bytes, target_name=None, target_id=None):
+# --- DATA PARSING FUNCTIONS ---
+
+def parse_athlete_info(raw_name_text):
+    """
+    Parses the complex NRAI name format.
+    Example input: "46 4902 SURYANSH NARAYAN\n(SHM1908201101)"
+    Or: "45 460 SUKHMANPREET SINGH\nBAJWA"
+    """
+    if not raw_name_text:
+        return "", ""
+        
+    text = str(raw_name_text).replace('\n', ' ').strip()
+    
+    # Try to find the Shooter ID (e.g., SHM..., HSM..., etc. in brackets)
+    shooter_id = ""
+    id_match = re.search(r'\(([A-Z]{3}\d+)\)', text)
+    if id_match:
+        shooter_id = id_match.group(1)
+        # Remove the ID from the name string for cleaner display
+        text = re.sub(r'\([A-Z]{3}\d+\)', '', text).strip()
+        
+    # Sometimes there are leading numbers (SrNo and CompNo) merged into the name cell
+    # e.g., "46 4902 SURYANSH NARAYAN"
+    # We use regex to remove leading digits and spaces
+    name = re.sub(r'^[\d\s]+', '', text).strip()
+    
+    return name, shooter_id
+
+def extract_tables_from_pdf(pdf_bytes, search_query=None):
     """
     Parses the PDF and extracts tables. 
-    If target_name or target_id is provided, it filters for those rows.
+    If search_query is provided, it filters rows where the query matches 
+    Name, Comp No, Shooter ID, or State.
     """
     all_extracted_data = []
     
     with pdfplumber.open(pdf_bytes) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
-            # Extract tables from the page
             tables = page.extract_tables()
             
             for table in tables:
                 if not table or len(table) < 2:
                     continue
                     
-                # The first row is usually the header. 
-                # We need to handle cases where headers span multiple lines or are None.
+                # Extract and clean headers
                 raw_headers = table[0]
                 headers = []
                 for h in raw_headers:
                     if h is None:
-                        headers.append("Col_Unnamed")
+                        headers.append("Unnamed")
                     else:
-                        # Clean up newlines and extra spaces in headers
-                        cleaned = str(h).replace('\n', ' ').strip()
-                        headers.append(cleaned)
+                        headers.append(str(h).replace('\n', ' ').strip())
                 
-                # Ensure headers are unique to avoid dict overwriting issues
+                # Make headers unique
                 unique_headers = []
                 for i, h in enumerate(headers):
                     if h in unique_headers:
@@ -119,40 +159,39 @@ def extract_tables_from_pdf(pdf_bytes, target_name=None, target_id=None):
                     else:
                         unique_headers.append(h)
                 
-                # Process data rows
                 for row in table[1:]:
-                    if not any(row): continue # Skip empty rows
+                    if not any(row): continue
                     
                     row_dict = dict(zip(unique_headers, row))
                     row_dict['Page'] = page_num
                     
-                    # --- NRAI Specific Logic for Shooter ID/Name ---
-                    # Example cell: "MUKUND MIDHVAN SABARINATH \n (SHM2312201301)"
-                    name_col = 'Athlete Name'
-                    comp_col = 'Comp No.'
+                    # --- NRAI Specific Cleaning ---
+                    name_col_key = 'Athlete Name' if 'Athlete Name' in row_dict else unique_headers[2]
+                    raw_name = row_dict.get(name_col_key, "")
                     
-                    # Check if Athlete Name contains the Comp No in brackets
-                    if name_col in row_dict and row_dict[name_col]:
-                        raw_name = str(row_dict[name_col])
-                        if '\n' in raw_name:
-                            parts = raw_name.split('\n')
-                            row_dict['Athlete Name'] = parts[0].strip()
-                            # If Comp No column is empty, extract from here
-                            if comp_col in row_dict and not row_dict[comp_col]:
-                                row_dict['Comp No.'] = parts[1].strip().replace('(', '').replace(')', '')
-
+                    clean_name, shooter_id = parse_athlete_info(raw_name)
+                    
+                    row_dict['Clean Athlete Name'] = clean_name
+                    row_dict['Shooter ID'] = shooter_id
+                    
                     # Filter Logic
-                    if target_name or target_id:
+                    if search_query:
+                        query = str(search_query).lower()
                         match = False
-                        # Safe string conversion
-                        current_name = str(row_dict.get('Athlete Name', '')).lower()
-                        current_id = str(row_dict.get('Comp No.', '')).lower()
                         
-                        if target_name and target_name.lower() in current_name:
-                            match = True
-                        if target_id and target_id.lower() in current_id:
-                            match = True
-                            
+                        # Search across multiple fields
+                        searchable_fields = [
+                            str(row_dict.get('Clean Athlete Name', '')).lower(),
+                            str(row_dict.get('Comp No.', '')).lower(),
+                            str(row_dict.get('Shooter ID', '')).lower(),
+                            str(row_dict.get('State', '')).lower()
+                        ]
+                        
+                        for field in searchable_fields:
+                            if query in field:
+                                match = True
+                                break
+                                
                         if match:
                             all_extracted_data.append(row_dict)
                     else:
@@ -165,102 +204,116 @@ def extract_tables_from_pdf(pdf_bytes, target_name=None, target_id=None):
 st.title("🎯 NRAI Results Extractor")
 st.markdown("Fetch and analyze shooting competition results directly from the NRAI website.")
 
-# Load links for autocomplete/search
-with st.spinner("Fetching latest competitions from NRAI..."):
-    competitions = get_competition_links()
+tab1, tab2 = st.tabs(["📊 View Competition Results", "🔍 Search Shooter"])
 
-if not competitions:
-    st.warning("Could not load competitions from NRAI. The site might be down or blocking requests.")
-else:
-    comp_titles = [c['title'] for c in competitions]
-
-    tab1, tab2 = st.tabs(["📊 View Competition Results", "🔍 Search Shooter"])
-
-    with tab1:
-        st.header("View Competition Results")
+with tab1:
+    st.header("View Competition Results")
+    st.write("Select a Year, Competition, and Event Category to view the results.")
+    
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        selected_year = st.selectbox("1. Select Year:", AVAILABLE_YEARS, index=len(AVAILABLE_YEARS)-1)
         
-        # Step 1: Select Competition
-        selected_comp_title = st.selectbox("1. Select Competition:", comp_titles, key="comp_view")
-        
-        # Step 2: Fetch Categories and Select
-        selected_comp = find_competition(selected_comp_title, competitions)
-        
-        if selected_comp:
-            with st.spinner("Fetching categories..."):
-                pdfs = get_pdf_links(selected_comp['url'])
+    with col2:
+        with st.spinner("Loading competitions..."):
+            competitions = get_competition_links(selected_year)
+            
+        if competitions:
+            comp_titles = [c['title'] for c in competitions]
+            selected_comp_title = st.selectbox("2. Select Competition:", comp_titles)
+            
+            # Find the URL for the selected competition
+            selected_comp_url = next(c['url'] for c in competitions if c['title'] == selected_comp_title)
+        else:
+            st.warning("No competitions found for this year.")
+            selected_comp_url = None
+            
+    with col3:
+        if selected_comp_url:
+            with st.spinner("Loading events..."):
+                pdfs = get_pdf_links(selected_comp_url)
                 
-            if not pdfs:
-                st.error("No result PDFs found for this competition.")
-            else:
-                # Create a list of category names for the dropdown
+            if pdfs:
                 pdf_names = [p['name'] for p in pdfs]
-                
-                selected_pdf_name = st.selectbox("2. Select Event Category:", pdf_names, key="cat_view")
-                
-                if st.button("Load Results", type="primary", key="btn_view"):
-                    # Find the selected PDF URL
-                    selected_pdf = next((p for p in pdfs if p['name'] == selected_pdf_name), None)
-                    
-                    if selected_pdf:
-                        with st.spinner(f"Downloading and parsing {selected_pdf['name']}..."):
-                            pdf_data = download_pdf(selected_pdf['url'])
-                            if pdf_data:
-                                df = extract_tables_from_pdf(pdf_data)
-                                if not df.empty:
-                                    st.success(f"Loaded data for: **{selected_pdf['name']}**")
-                                    st.dataframe(df, use_container_width=True)
-                                    
-                                    # Option to download as CSV
-                                    csv = df.to_csv(index=False).encode('utf-8')
-                                    st.download_button("Download CSV", csv, f"{selected_pdf['name']}.csv", "text/csv")
-                                else:
-                                    st.warning("Could not extract table data from the PDF. It might be an image-based PDF or an unsupported format.")
-
-    with tab2:
-        st.header("Search for a Shooter")
-        st.write("Find specific scores for a shooter in a specific event category.")
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            # Step 1: Select Competition
-            selected_comp_search = st.selectbox("1. Select Competition:", comp_titles, key="comp_search")
-            
-            # Step 2: Fetch Categories and Select
-            selected_comp_search_obj = find_competition(selected_comp_search, competitions)
-            
-            if selected_comp_search_obj:
-                with st.spinner("Fetching categories..."):
-                    pdfs_search = get_pdf_links(selected_comp_search_obj['url'])
-                
-                if pdfs_search:
-                    pdf_names_search = [p['name'] for p in pdfs_search]
-                    selected_pdf_name_search = st.selectbox("2. Select Event Category:", pdf_names_search, key="cat_search")
-                else:
-                    st.warning("No categories found.")
-                    selected_pdf_name_search = None
-
-        with col2:
-            # Step 3: Input Shooter Query
-            shooter_query = st.text_input("3. Enter Shooter Name or Comp No.:", placeholder="e.g., SIDDHARTH or 5187")
-            
-        if st.button("Search Shooter", type="primary", key="btn_search"):
-            if not shooter_query:
-                st.warning("Please enter a shooter name or ID.")
-            elif not selected_comp_search_obj or not pdfs_search:
-                st.warning("Please ensure a valid competition and category are selected.")
+                selected_pdf_name = st.selectbox("3. Select Event Category:", pdf_names)
+                selected_pdf_url = next(p['url'] for p in pdfs if p['name'] == selected_pdf_name)
             else:
-                selected_pdf_search = next((p for p in pdfs_search if p['name'] == selected_pdf_name_search), None)
-                
-                if selected_pdf_search:
-                    with st.spinner(f"Searching in {selected_pdf_search['name']}..."):
-                        pdf_data = download_pdf(selected_pdf_search['url'])
+                st.warning("No events found for this competition.")
+                selected_pdf_url = None
+
+    if selected_comp_url and selected_pdf_url:
+        if st.button("Load Results", type="primary"):
+            with st.spinner(f"Downloading and parsing {selected_pdf_name}..."):
+                pdf_data = download_pdf(selected_pdf_url)
+                if pdf_data:
+                    df = extract_tables_from_pdf(pdf_data)
+                    if not df.empty:
+                        st.success(f"Loaded data for: **{selected_pdf_name}**")
                         
-                        if pdf_data:
-                            # Pass the query to filter both Name and ID
-                            df = extract_tables_from_pdf(pdf_data, target_name=shooter_query, target_id=shooter_query)
+                        # Reorder columns for better readability
+                        display_cols = ['Comp No.', 'Clean Athlete Name', 'Shooter ID', 'State'] + [c for c in df.columns if c not in ['Comp No.', 'Clean Athlete Name', 'Shooter ID', 'State', 'Athlete Name', 'Unnamed', 'Page']]
+                        st.dataframe(df[[c for c in display_cols if c in df.columns]], use_container_width=True)
+                        
+                        csv = df.to_csv(index=False).encode('utf-8')
+                        st.download_button("Download CSV", csv, f"{selected_pdf_name}.csv", "text/csv")
+                    else:
+                        st.warning("Could not extract table data from the PDF.")
+
+
+with tab2:
+    st.header("Search for a Shooter")
+    st.write("Search by Name, Comp No., Shooter ID, or State across a specific event.")
+    
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        search_year = st.selectbox("1. Select Year:", AVAILABLE_YEARS, index=len(AVAILABLE_YEARS)-1, key="search_year")
+        
+    with col2:
+        with st.spinner("Loading competitions..."):
+            search_competitions = get_competition_links(search_year)
+            
+        if search_competitions:
+            search_comp_titles = [c['title'] for c in search_competitions]
+            search_comp_title = st.selectbox("2. Select Competition:", search_comp_titles, key="search_comp")
+            search_comp_url = next(c['url'] for c in search_competitions if c['title'] == search_comp_title)
+        else:
+            st.warning("No competitions found.")
+            search_comp_url = None
+            
+    with col3:
+        if search_comp_url:
+            with st.spinner("Loading events..."):
+                search_pdfs = get_pdf_links(search_comp_url)
+                
+            if search_pdfs:
+                search_pdf_names = [p['name'] for p in search_pdfs]
+                search_pdf_name = st.selectbox("3. Select Event Category:", search_pdf_names, key="search_pdf")
+                search_pdf_url = next(p['url'] for p in search_pdfs if p['name'] == search_pdf_name)
+            else:
+                st.warning("No events found.")
+                search_pdf_url = None
+                
+    if search_comp_url and search_pdf_url:
+        st.markdown("---")
+        shooter_query = st.text_input("4. Enter Search Term (Name, Comp No., Shooter ID, or State):", 
+                                      placeholder="e.g., SURYANSH, 4902, SHM1908201101, or U.P.")
+        
+        if st.button("Search Shooter", type="primary"):
+            if not shooter_query:
+                st.warning("Please enter a search term.")
+            else:
+                with st.spinner(f"Searching in {search_pdf_name}..."):
+                    pdf_data = download_pdf(search_pdf_url)
+                    
+                    if pdf_data:
+                        df = extract_tables_from_pdf(pdf_data, search_query=shooter_query)
+                        
+                        if not df.empty:
+                            st.success(f"Found {len(df)} matching record(s) in **{search_pdf_name}**!")
                             
-                            if not df.empty:
-                                st.success(f"Found {len(df)} matching record(s) in **{selected_pdf_search['name']}**!")
-                                st.dataframe(df, use_container_width=True)
-                            else:
-                                st.info(f"No results found for '{shooter_query}' in this category. Try a different spelling or ID.")
+                            display_cols = ['Comp No.', 'Clean Athlete Name', 'Shooter ID', 'State'] + [c for c in df.columns if c not in ['Comp No.', 'Clean Athlete Name', 'Shooter ID', 'State', 'Athlete Name', 'Unnamed', 'Page']]
+                            st.dataframe(df[[c for c in display_cols if c in df.columns]], use_container_width=True)
+                        else:
+                            st.info(f"No results found for '{shooter_query}'. Try a different search term.")
