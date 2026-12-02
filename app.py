@@ -5,8 +5,6 @@ import pdfplumber
 import pandas as pd
 import io
 import re
-import asyncio
-from playwright.async_api import async_playwright
 
 # --- CONFIGURATION ---
 BASE_URL = "https://www.thenrai.in/"
@@ -14,56 +12,71 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-# Years available on the NRAI site (as per your request)
+# Years available on the NRAI site
 AVAILABLE_YEARS = [str(year) for year in range(2015, 2027)]
 
 st.set_page_config(page_title="NRAI Results Scraper", layout="wide")
 
-# --- SCRAPING FUNCTIONS (Playwright for dynamic loading) ---
-
-async def fetch_competitions_for_year(year):
-    """Uses Playwright to select a year and scrape the resulting competition links."""
-    competitions = []
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        page = await browser.new_page()
-        
-        try:
-            await page.goto(f"{BASE_URL}results.aspx", timeout=30000)
-            
-            # Select the year from the dropdown. 
-            # We find the select element and choose the option with the matching value.
-            await page.select_option("select", value=year)
-            
-            # Wait for the ASP.NET postback to finish and the page to update
-            await page.wait_for_load_state("networkidle", timeout=15000)
-            
-            content = await page.content()
-            soup = BeautifulSoup(content, "html.parser")
-            
-            for a_tag in soup.find_all('a', href=True):
-                if 'details.aspx?view=' in a_tag['href']:
-                    full_url = f"{BASE_URL}{a_tag['href']}"
-                    text = a_tag.text.strip()
-                    clean_text = re.sub(r'^\d+\.\s*', '', text)
-                    competitions.append({"title": clean_text, "url": full_url})
-                    
-        except Exception as e:
-            print(f"Error fetching year {year}: {e}")
-        finally:
-            await browser.close()
-            
-    return competitions
+# --- SCRAPING FUNCTIONS (Pure Requests) ---
 
 @st.cache_data(show_spinner=False)
 def get_competition_links(year):
-    """Wrapper to run the async Playwright function in Streamlit."""
-    return asyncio.run(fetch_competitions_for_year(year))
+    """Fetches competitions for a specific year using pure requests (bypassing ASP.NET postback)."""
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    
+    try:
+        # 1. Get the initial page to extract hidden ASP.NET tokens
+        initial_response = session.get(f"{BASE_URL}results.aspx", timeout=15)
+        initial_response.raise_for_status()
+        soup = BeautifulSoup(initial_response.content, "html.parser")
+        
+        # 2. Extract the hidden tokens required for form submission
+        viewstate = soup.find("input", {"name": "__VIEWSTATE"})["value"]
+        eventvalidation = soup.find("input", {"name": "__EVENTVALIDATION"})["value"]
+        
+        # 3. Find the exact name of the year dropdown
+        # (Usually it's something like 'ctl00$ContentPlaceHolder1$ddlYear')
+        select_tag = soup.find("select", id=re.compile(r"ddlYear|DropDownList1", re.I))
+        if not select_tag:
+            st.error("Could not find the Year dropdown on the NRAI site. The layout may have changed.")
+            return []
+        select_name = select_tag["name"]
+        
+        # 4. Prepare the POST payload
+        payload = {
+            "__EVENTTARGET": select_name, # Triggers the dropdown change event
+            "__EVENTARGUMENT": "",
+            "__VIEWSTATE": viewstate,
+            "__EVENTVALIDATION": eventvalidation,
+            select_name: year # The selected year
+        }
+        
+        # 5. Send the POST request
+        response = session.post(f"{BASE_URL}results.aspx", data=payload, timeout=15)
+        response.raise_for_status()
+        
+        # 6. Parse the new page content
+        new_soup = BeautifulSoup(response.content, "html.parser")
+        competitions = []
+        
+        for a_tag in new_soup.find_all('a', href=True):
+            if 'details.aspx?view=' in a_tag['href']:
+                full_url = f"{BASE_URL}{a_tag['href']}"
+                text = a_tag.text.strip()
+                clean_text = re.sub(r'^\d+\.\s*', '', text)
+                competitions.append({"title": clean_text, "url": full_url})
+                
+        return competitions
+        
+    except Exception as e:
+        st.error(f"Error fetching competitions for {year}: {e}")
+        return []
 
 def get_pdf_links(competition_url):
     """Goes to the competition detail page and extracts PDF links with their categories."""
     try:
-        response = requests.get(competition_url, headers=HEADERS)
+        response = requests.get(competition_url, headers=HEADERS, timeout=15)
         response.raise_for_status()
         soup = BeautifulSoup(response.content, "html.parser")
         
@@ -91,7 +104,7 @@ def get_pdf_links(competition_url):
 def download_pdf(url):
     """Downloads a PDF into memory."""
     try:
-        response = requests.get(url, headers=HEADERS)
+        response = requests.get(url, headers=HEADERS, timeout=30)
         response.raise_for_status()
         return io.BytesIO(response.content)
     except Exception as e:
@@ -120,7 +133,6 @@ def parse_athlete_info(raw_name_text):
         text = re.sub(r'\([A-Z]{3}\d+\)', '', text).strip()
         
     # Sometimes there are leading numbers (SrNo and CompNo) merged into the name cell
-    # e.g., "46 4902 SURYANSH NARAYAN"
     # We use regex to remove leading digits and spaces
     name = re.sub(r'^[\d\s]+', '', text).strip()
     
@@ -226,7 +238,7 @@ with tab1:
             # Find the URL for the selected competition
             selected_comp_url = next(c['url'] for c in competitions if c['title'] == selected_comp_title)
         else:
-            st.warning("No competitions found for this year.")
+            st.warning(f"No competitions found for {selected_year}.")
             selected_comp_url = None
             
     with col3:
@@ -242,7 +254,7 @@ with tab1:
                 st.warning("No events found for this competition.")
                 selected_pdf_url = None
 
-    if selected_comp_url and selected_pdf_url:
+    if selected_comp_url and 'selected_pdf_url' in locals() and selected_pdf_url:
         if st.button("Load Results", type="primary"):
             with st.spinner(f"Downloading and parsing {selected_pdf_name}..."):
                 pdf_data = download_pdf(selected_pdf_url)
@@ -279,7 +291,7 @@ with tab2:
             search_comp_title = st.selectbox("2. Select Competition:", search_comp_titles, key="search_comp")
             search_comp_url = next(c['url'] for c in search_competitions if c['title'] == search_comp_title)
         else:
-            st.warning("No competitions found.")
+            st.warning(f"No competitions found for {search_year}.")
             search_comp_url = None
             
     with col3:
@@ -295,7 +307,7 @@ with tab2:
                 st.warning("No events found.")
                 search_pdf_url = None
                 
-    if search_comp_url and search_pdf_url:
+    if search_comp_url and 'search_pdf_url' in locals() and search_pdf_url:
         st.markdown("---")
         shooter_query = st.text_input("4. Enter Search Term (Name, Comp No., Shooter ID, or State):", 
                                       placeholder="e.g., SURYANSH, 4902, SHM1908201101, or U.P.")
