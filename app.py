@@ -5,6 +5,10 @@ import pdfplumber
 import pandas as pd
 import io
 import re
+import os
+import subprocess
+import asyncio
+from playwright.async_api import async_playwright
 
 # --- CONFIGURATION ---
 BASE_URL = "https://www.thenrai.in/"
@@ -12,66 +16,64 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-# Years available on the NRAI site
 AVAILABLE_YEARS = [str(year) for year in range(2015, 2027)]
 
 st.set_page_config(page_title="NRAI Results Scraper", layout="wide")
 
-# --- SCRAPING FUNCTIONS (Pure Requests) ---
+# --- PLAYWRIGHT INSTALLATION (For Streamlit Cloud) ---
+@st.cache_resource
+def install_playwright():
+    """Installs the Chromium browser for Playwright on Streamlit Cloud."""
+    # Check if browser is already installed to save time on reruns
+    if not os.path.exists("/home/appuser/.cache/ms-playwright"):
+        with st.spinner("First-time setup: Installing browser (this may take a minute)..."):
+            subprocess.run(["playwright", "install", "chromium"], check=True)
+
+# Trigger the installation
+install_playwright()
+
+# --- SCRAPING FUNCTIONS (Playwright) ---
+
+async def fetch_competitions_playwright(year):
+    """Uses Playwright to bypass IP blocks and handle the ASP.NET dropdown."""
+    competitions = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        
+        try:
+            # 1. Navigate to the page
+            await page.goto(f"{BASE_URL}results.aspx", timeout=30000)
+            
+            # 2. Select the year from the dropdown
+            # This triggers the ASP.NET __doPostBack
+            await page.select_option("select", value=year)
+            
+            # 3. Wait for the page to finish reloading after the postback
+            await page.wait_for_load_state("networkidle", timeout=15000)
+            
+            # 4. Extract the HTML and parse it
+            content = await page.content()
+            soup = BeautifulSoup(content, "html.parser")
+            
+            for a_tag in soup.find_all('a', href=True):
+                if 'details.aspx?view=' in a_tag['href']:
+                    full_url = f"{BASE_URL}{a_tag['href']}"
+                    text = a_tag.text.strip()
+                    clean_text = re.sub(r'^\d+\.\s*', '', text)
+                    competitions.append({"title": clean_text, "url": full_url})
+                    
+        except Exception as e:
+            st.error(f"Error fetching year {year}: {e}")
+        finally:
+            await browser.close()
+            
+    return competitions
 
 @st.cache_data(show_spinner=False)
 def get_competition_links(year):
-    """Fetches competitions for a specific year using pure requests (bypassing ASP.NET postback)."""
-    session = requests.Session()
-    session.headers.update(HEADERS)
-    
-    try:
-        # 1. Get the initial page to extract hidden ASP.NET tokens
-        initial_response = session.get(f"{BASE_URL}results.aspx", timeout=15)
-        initial_response.raise_for_status()
-        soup = BeautifulSoup(initial_response.content, "html.parser")
-        
-        # 2. Extract the hidden tokens required for form submission
-        viewstate = soup.find("input", {"name": "__VIEWSTATE"})["value"]
-        eventvalidation = soup.find("input", {"name": "__EVENTVALIDATION"})["value"]
-        
-        # 3. Find the exact name of the year dropdown
-        # (Usually it's something like 'ctl00$ContentPlaceHolder1$ddlYear')
-        select_tag = soup.find("select", id=re.compile(r"ddlYear|DropDownList1", re.I))
-        if not select_tag:
-            st.error("Could not find the Year dropdown on the NRAI site. The layout may have changed.")
-            return []
-        select_name = select_tag["name"]
-        
-        # 4. Prepare the POST payload
-        payload = {
-            "__EVENTTARGET": select_name, # Triggers the dropdown change event
-            "__EVENTARGUMENT": "",
-            "__VIEWSTATE": viewstate,
-            "__EVENTVALIDATION": eventvalidation,
-            select_name: year # The selected year
-        }
-        
-        # 5. Send the POST request
-        response = session.post(f"{BASE_URL}results.aspx", data=payload, timeout=15)
-        response.raise_for_status()
-        
-        # 6. Parse the new page content
-        new_soup = BeautifulSoup(response.content, "html.parser")
-        competitions = []
-        
-        for a_tag in new_soup.find_all('a', href=True):
-            if 'details.aspx?view=' in a_tag['href']:
-                full_url = f"{BASE_URL}{a_tag['href']}"
-                text = a_tag.text.strip()
-                clean_text = re.sub(r'^\d+\.\s*', '', text)
-                competitions.append({"title": clean_text, "url": full_url})
-                
-        return competitions
-        
-    except Exception as e:
-        st.error(f"Error fetching competitions for {year}: {e}")
-        return []
+    """Wrapper to run the async Playwright function in Streamlit's synchronous environment."""
+    return asyncio.run(fetch_competitions_playwright(year))
 
 def get_pdf_links(competition_url):
     """Goes to the competition detail page and extracts PDF links with their categories."""
@@ -117,7 +119,6 @@ def parse_athlete_info(raw_name_text):
     """
     Parses the complex NRAI name format.
     Example input: "46 4902 SURYANSH NARAYAN\n(SHM1908201101)"
-    Or: "45 460 SUKHMANPREET SINGH\nBAJWA"
     """
     if not raw_name_text:
         return "", ""
@@ -129,11 +130,10 @@ def parse_athlete_info(raw_name_text):
     id_match = re.search(r'\(([A-Z]{3}\d+)\)', text)
     if id_match:
         shooter_id = id_match.group(1)
-        # Remove the ID from the name string for cleaner display
+        # Remove the ID from the name string
         text = re.sub(r'\([A-Z]{3}\d+\)', '', text).strip()
         
-    # Sometimes there are leading numbers (SrNo and CompNo) merged into the name cell
-    # We use regex to remove leading digits and spaces
+    # Remove leading numbers (SrNo and CompNo)
     name = re.sub(r'^[\d\s]+', '', text).strip()
     
     return name, shooter_id
@@ -141,8 +141,6 @@ def parse_athlete_info(raw_name_text):
 def extract_tables_from_pdf(pdf_bytes, search_query=None):
     """
     Parses the PDF and extracts tables. 
-    If search_query is provided, it filters rows where the query matches 
-    Name, Comp No, Shooter ID, or State.
     """
     all_extracted_data = []
     
@@ -154,7 +152,6 @@ def extract_tables_from_pdf(pdf_bytes, search_query=None):
                 if not table or len(table) < 2:
                     continue
                     
-                # Extract and clean headers
                 raw_headers = table[0]
                 headers = []
                 for h in raw_headers:
@@ -191,7 +188,6 @@ def extract_tables_from_pdf(pdf_bytes, search_query=None):
                         query = str(search_query).lower()
                         match = False
                         
-                        # Search across multiple fields
                         searchable_fields = [
                             str(row_dict.get('Clean Athlete Name', '')).lower(),
                             str(row_dict.get('Comp No.', '')).lower(),
@@ -228,14 +224,13 @@ with tab1:
         selected_year = st.selectbox("1. Select Year:", AVAILABLE_YEARS, index=len(AVAILABLE_YEARS)-1)
         
     with col2:
-        with st.spinner("Loading competitions..."):
+        with st.spinner("Loading competitions (using headless browser)..."):
             competitions = get_competition_links(selected_year)
             
         if competitions:
             comp_titles = [c['title'] for c in competitions]
             selected_comp_title = st.selectbox("2. Select Competition:", comp_titles)
             
-            # Find the URL for the selected competition
             selected_comp_url = next(c['url'] for c in competitions if c['title'] == selected_comp_title)
         else:
             st.warning(f"No competitions found for {selected_year}.")
@@ -263,7 +258,6 @@ with tab1:
                     if not df.empty:
                         st.success(f"Loaded data for: **{selected_pdf_name}**")
                         
-                        # Reorder columns for better readability
                         display_cols = ['Comp No.', 'Clean Athlete Name', 'Shooter ID', 'State'] + [c for c in df.columns if c not in ['Comp No.', 'Clean Athlete Name', 'Shooter ID', 'State', 'Athlete Name', 'Unnamed', 'Page']]
                         st.dataframe(df[[c for c in display_cols if c in df.columns]], use_container_width=True)
                         
