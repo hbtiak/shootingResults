@@ -4,3 +4,4 @@ beautifulsoup4
 pdfplumber
 pandas
 playwright
+pyarrow<25.0.0
